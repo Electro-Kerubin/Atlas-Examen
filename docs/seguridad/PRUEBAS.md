@@ -1,14 +1,14 @@
 # Pruebas de Atlas: cobertura y resultados
 
-Resultados de la ejecución local del 07-12-2026. El código de la aplicación no se modificó.
+Resultados de la ejecución local del 08-12-2026. El código de la aplicación no se modificó.
 
 - ✅ cumple.
 - ❌ no cumple: la prueba falla a propósito y es un hallazgo (`[SEGURIDAD]` o `[HALLAZGO]` en su nombre).
 
 | Suite | Total | Pasan | Fallan |
 |---|---:|---:|---:|
-| Unitarias (`BACKEND/tests`) | 135 | 82 | 53 |
-| E2E (`e2e/tests`, Chromium) | 57 | 35 | 22 |
+| Unitarias (`BACKEND/tests`) | 136 | 82 | 54 |
+| E2E (`e2e/tests`, Chromium) | 81 | 46 | 35 |
 
 ## Cobertura por módulo
 
@@ -91,6 +91,33 @@ Resultados de la ejecución local del 07-12-2026. El código de la aplicación n
 | Generar un enlace desde la interfaz (la pantalla queda en blanco) | ERS 2.2 | ❌ |
 | Acceder con la clave, rechazar clave incorrecta, desactivar | ERS 2.2 | ✅ |
 | Métricas de la empresa y contratos vencidos | RF-5.4 | ✅ |
+
+## Casos de prueba CP-01 a CP-30
+
+Pruebas que completan el documento "Casos de prueba Atlas": `e2e/tests/casos-prueba.spec.ts` y, para CP-05, `BACKEND/tests/autenticacion.test.js`. El resto de cada caso está en las suites por módulo.
+
+| Caso | Qué agrega la prueba | Resultado |
+|---|---|---|
+| CP-03 | Inyección SQL en el login | ✅ |
+| CP-04 | El token deja de servir tras el logout | ❌ |
+| CP-05 | El bloqueo dura 15 minutos | ❌ |
+| CP-07 | Política de contraseñas en la pantalla de registro | ❌ |
+| CP-08 | Mensaje ante correo de empresa repetido (muestra el error de la base de datos) | ❌ |
+| CP-09 | Validación de nombre y correo de la empresa | ✅ |
+| CP-11 | El usuario creado puede iniciar sesión | ✅ |
+| CP-12 | El editor no crea contratos ni entra a `/clientes/nuevo` | ❌ |
+| CP-14 | Cambio de rol desde la pantalla | ✅ |
+| CP-15 | El usuario eliminado no puede ingresar | ❌ |
+| CP-20 | Paginación de clientes | ✅ |
+| CP-22 | El contrato con fechas incoherentes no se crea | ✅ |
+| CP-22 | El mensaje explica el problema de las fechas | ❌ |
+| CP-23 | Varios PDF a la vez | ✅ |
+| CP-23 | Adjuntar DOC, PPT y JPG | ❌ |
+| CP-24 | Subida y descarga de 9 MB en 10 segundos o menos (API, equipo local) | ✅ |
+| CP-25 | Etiquetas Vigente, por vencer y Vencido | ✅ |
+| CP-27 | Auditoría al crear y editar contratos | ✅ |
+| CP-28 | Auditoría al editar usuarios | ✅ |
+| CP-29 | La subida de un documento queda registrada como tal | ❌ |
 
 ## Pruebas unitarias
 

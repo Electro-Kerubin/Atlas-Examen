@@ -107,6 +107,14 @@ describe("Autenticación: intentos fallidos y bloqueo (RF-1.3)", () => {
     await fallar(5);
     assert.notEqual((await login("admin", "admin")).status, 200);
   });
+
+  it("[SEGURIDAD] CP-05: el bloqueo dura 15 minutos y luego se levanta", async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    await fallar(5);
+    assert.notEqual((await login("admin", "admin")).status, 200, "no hubo bloqueo");
+    t.mock.timers.tick(15 * 60 * 1000 + 1000);
+    assert.equal((await login("admin", "admin")).status, 200);
+  });
 });
 
 describe("Permisos por rol (RF-3.2, NFR-SEG-4)", () => {
