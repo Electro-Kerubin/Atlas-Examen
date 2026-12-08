@@ -1,2 +1,6 @@
 BACKEND/node_modules
 FRONTEND/node_modules
+# Salidas del pipeline
+BACKEND/coverage
+BACKEND/reportes
+gitleaks.sarif

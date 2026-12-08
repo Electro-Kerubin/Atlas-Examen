@@ -1,0 +1,441 @@
+name: ATLAS DevSecOps
+
+# Pipeline CI/CD con controles de seguridad (Shift-Left).
+# Etapas: Source -> Build/Test -> Análisis de seguridad -> Deploy staging -> DAST -> Deploy.
+# Ver docs/seguridad/PIPELINE.md para secretos, variables y criterios.
+#
+# El proyecto es INTENCIONALMENTE vulnerable (ramo de seguridad de software), por lo
+# que los controles de seguridad se ejecutan y generan reporte, pero NO bloquean el
+# pipeline salvo que se defina la variable de repositorio SECURITY_GATE = true.
+
+on:
+  push:
+    branches: [main, qa]
+  pull_request:
+    branches: [main, qa]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  NODE_VERSION: "22"
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1. SOURCE - Validación de secretos (el primero: es el control más rápido)
+  # ---------------------------------------------------------------------------
+  secrets:
+    name: Secretos (Gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Escanear secretos en el historial
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -v "$PWD:/repo" \
+            zricethezav/gitleaks:v8.18.4 detect --source=/repo \
+            --report-format=sarif --report-path=/repo/gitleaks.sarif \
+            --redact --verbose
+
+      - name: Publicar reporte
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-gitleaks
+          path: gitleaks.sarif
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # 2. BUILD - Backend
+  # ---------------------------------------------------------------------------
+  backend:
+    name: Backend (build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [secrets]
+    defaults:
+      run:
+        working-directory: BACKEND
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: BACKEND/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      - name: Validar sintaxis
+        run: find src -name '*.js' -print0 | xargs -0 -n1 node --check
+
+  # ---------------------------------------------------------------------------
+  # 2. TEST - Pruebas unitarias del backend (base de la pirámide: rápidas primero)
+  # ---------------------------------------------------------------------------
+  unit-tests:
+    name: Pruebas unitarias (backend)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [backend]
+    defaults:
+      run:
+        working-directory: BACKEND
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: BACKEND/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      # Algunas pruebas detectan defectos conocidos (sistema intencionalmente vulnerable):
+      # no bloquean el pipeline salvo que SECURITY_GATE = true, igual que los demás controles.
+      - name: Pruebas unitarias / humo con cobertura
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        run: |
+          mkdir -p coverage reportes
+          node --test --experimental-test-coverage --test-coverage-include="src/**" \
+            --test-reporter=spec --test-reporter-destination=stdout \
+            --test-reporter=lcov --test-reporter-destination=coverage/lcov.info \
+            --test-reporter=junit --test-reporter-destination=reportes/unitarias-junit.xml \
+            "tests/**/*.test.js"
+
+      - name: Ajustar rutas del lcov a la raíz del repo (SonarCloud)
+        run: sed -i 's#^SF:#SF:BACKEND/#' coverage/lcov.info
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cobertura-backend
+          path: BACKEND/coverage/lcov.info
+
+      # Reporte descargable de las pruebas unitarias (HTML + JUnit). Solo informa.
+      - name: Generar reporte de pruebas unitarias
+        if: always()
+        working-directory: .
+        run: node .github/scripts/generar-reporte.mjs BACKEND/reportes/unitarias-junit.xml BACKEND/reportes/reporte-unitarias.html
+
+      - name: Publicar reporte de pruebas unitarias
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-unitarias
+          path: |
+            BACKEND/reportes/reporte-unitarias.html
+            BACKEND/reportes/unitarias-junit.xml
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # 2. BUILD + TEST - Frontend
+  # ---------------------------------------------------------------------------
+  frontend:
+    name: Frontend (lint + build)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [secrets]
+    defaults:
+      run:
+        working-directory: FRONTEND
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: FRONTEND/package-lock.json
+
+      - name: Instalar dependencias
+        run: npm ci
+
+      # Calidad de código; usa el mismo interruptor que los controles de seguridad.
+      - name: Lint
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        run: npm run lint
+
+      - name: Build
+        run: npm run build
+
+  # ---------------------------------------------------------------------------
+  # 3. ANÁLISIS DE SEGURIDAD - SCA (dependencias) con Snyk, backend y frontend
+  # ---------------------------------------------------------------------------
+  sca:
+    name: SCA Snyk (${{ matrix.project }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [secrets]
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [BACKEND, FRONTEND]
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+
+      - name: Verificar token de Snyk
+        if: env.SNYK_TOKEN == ''
+        run: echo "::warning::SNYK_TOKEN no está definido; se omite el análisis SCA."
+
+      - name: Instalar dependencias (sin scripts)
+        if: env.SNYK_TOKEN != ''
+        working-directory: ${{ matrix.project }}
+        run: npm ci --ignore-scripts
+
+      - name: Snyk test
+        if: env.SNYK_TOKEN != ''
+        working-directory: ${{ matrix.project }}
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        run: |
+          npm install -g snyk
+          snyk test --severity-threshold=high --sarif-file-output=snyk-${{ matrix.project }}.sarif
+
+      - name: Publicar reporte
+        if: always() && env.SNYK_TOKEN != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-snyk-${{ matrix.project }}
+          path: ${{ matrix.project }}/snyk-${{ matrix.project }}.sarif
+          if-no-files-found: ignore
+
+  # ---------------------------------------------------------------------------
+  # 3. ANÁLISIS DE SEGURIDAD - SAST con SonarCloud (backend + frontend)
+  # ---------------------------------------------------------------------------
+  sast:
+    name: SAST SonarCloud
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [unit-tests, frontend]
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # SonarCloud necesita el historial completo para atribuir issues
+
+      - name: Verificar token de SonarCloud
+        if: env.SONAR_TOKEN == ''
+        run: echo "::warning::SONAR_TOKEN no está definido; se omite el análisis SAST."
+
+      - name: Descargar cobertura del backend
+        if: env.SONAR_TOKEN != ''
+        uses: actions/download-artifact@v4
+        with:
+          name: cobertura-backend
+          path: BACKEND/coverage
+
+      - name: Análisis SonarCloud
+        if: env.SONAR_TOKEN != ''
+        uses: SonarSource/sonarqube-scan-action@v5
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        with:
+          args: >
+            -Dsonar.organization=${{ vars.SONAR_ORGANIZATION }}
+            -Dsonar.projectKey=${{ vars.SONAR_PROJECT_KEY }}
+            -Dsonar.qualitygate.wait=${{ vars.SECURITY_GATE == 'true' }}
+
+  # ---------------------------------------------------------------------------
+  # 3. TEST - Pruebas de frontend (E2E) con Playwright contra el staging efímero
+  #    Las pruebas viven en e2e/tests. Solo se instala y ejecuta Chromium (los demás
+  #    proyectos de e2e/playwright.config.ts requieren sus propios navegadores).
+  # ---------------------------------------------------------------------------
+  e2e:
+    name: Pruebas Frontend (Playwright)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    needs: [unit-tests, frontend]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+          cache-dependency-path: e2e/package-lock.json
+
+      # BACKEND/Dockerfile hace COPY uploads/ y ese directorio no está versionado.
+      - name: Preparar directorio de uploads
+        run: mkdir -p BACKEND/uploads
+
+      - name: Levantar staging (docker compose)
+        run: docker compose up -d --build
+
+      - name: Esperar servicios
+        run: |
+          for url in http://localhost:4451/ http://localhost:3351/; do
+            ok=0
+            for i in $(seq 1 40); do
+              if curl -fsS -o /dev/null "$url"; then ok=1; break; fi
+              sleep 3
+            done
+            [ "$ok" = 1 ] || { echo "::error::$url no respondió a tiempo"; docker compose logs; exit 1; }
+          done
+
+      - name: Instalar dependencias de Playwright
+        working-directory: e2e
+        run: npm ci
+
+      - name: Instalar navegador (Chromium)
+        working-directory: e2e
+        run: npx playwright install --with-deps chromium
+
+      # Algunas pruebas detectan defectos conocidos (sistema intencionalmente vulnerable):
+      # no bloquean el pipeline salvo que SECURITY_GATE = true, igual que los demás controles.
+      - name: Ejecutar pruebas de Playwright
+        working-directory: e2e
+        # Tope propio: si se excede, el paso falla pero el reporte y la limpieza igual se ejecutan.
+        timeout-minutes: 20
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        env:
+          BASE_URL: http://localhost:3351
+        run: npx playwright test --project=chromium
+
+      - name: Publicar reporte de Playwright
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reporte-playwright
+          path: e2e/playwright-report
+          if-no-files-found: ignore
+
+      - name: Logs de contenedores
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Bajar staging
+        if: always()
+        run: docker compose down -v
+
+  # ---------------------------------------------------------------------------
+  # 4. DEPLOY STAGING + DAST - OWASP ZAP (Spider -> Active Scan -> Report)
+  #    Solo contra el entorno efímero levantado en este runner (propio y autorizado).
+  # ---------------------------------------------------------------------------
+  staging-dast:
+    name: Staging + DAST (OWASP ZAP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    needs: [unit-tests, frontend]
+    steps:
+      - uses: actions/checkout@v4
+
+      # BACKEND/Dockerfile hace COPY uploads/ y ese directorio no está versionado.
+      - name: Preparar directorio de uploads
+        run: mkdir -p BACKEND/uploads
+
+      - name: Levantar staging (docker compose)
+        run: docker compose up -d --build
+
+      - name: Esperar servicios
+        run: |
+          for url in http://localhost:4451/ http://localhost:3351/; do
+            ok=0
+            for i in $(seq 1 40); do
+              if curl -fsS -o /dev/null "$url"; then ok=1; break; fi
+              sleep 3
+            done
+            [ "$ok" = 1 ] || { echo "::error::$url no respondió a tiempo"; docker compose logs; exit 1; }
+          done
+
+      - name: Pruebas E2E de humo sobre staging
+        run: |
+          curl -fsS http://localhost:4451/ | grep -q '"status":"ok"'
+          curl -fsS -o /dev/null http://localhost:4451/docs/
+          curl -fsS http://localhost:3351/ | grep -q 'id="root"'
+
+      - name: ZAP Full Scan - Frontend
+        uses: zaproxy/action-full-scan@v0.12.0
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        with:
+          target: http://localhost:3351
+          allow_issue_writing: false
+          fail_action: ${{ vars.SECURITY_GATE == 'true' }}
+          artifact_name: reporte-zap-frontend
+          cmd_options: -m 3
+
+      - name: ZAP API Scan - Backend (OpenAPI)
+        uses: zaproxy/action-api-scan@v0.10.0
+        timeout-minutes: 20
+        continue-on-error: ${{ vars.SECURITY_GATE != 'true' }}
+        with:
+          target: http://localhost:4451/openapi.json
+          format: openapi
+          allow_issue_writing: false
+          fail_action: ${{ vars.SECURITY_GATE == 'true' }}
+          artifact_name: reporte-zap-api
+
+      - name: Logs de contenedores
+        if: failure()
+        run: docker compose logs --tail=200
+
+      - name: Bajar staging
+        if: always()
+        run: docker compose down -v
+
+  # ---------------------------------------------------------------------------
+  # 5. DEPLOY - Publicar imágenes en GHCR (solo main, tras pasar todo lo anterior)
+  #    Usar el environment "production" permite exigir aprobación manual.
+  # ---------------------------------------------------------------------------
+  deploy:
+    name: Deploy (imágenes a GHCR)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    needs: [secrets, backend, unit-tests, frontend, e2e, sca, sast, staging-dast]
+    if: github.ref == 'refs/heads/main' && github.event_name == 'push'
+    environment: production
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Preparar directorio de uploads
+        run: mkdir -p BACKEND/uploads
+
+      - name: Nombre de imagen en minúsculas
+        run: echo "IMAGE_PREFIX=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}" >> "$GITHUB_ENV"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Publicar backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./BACKEND
+          push: true
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/atlas-backend:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}/atlas-backend:latest
+
+      - name: Publicar frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./FRONTEND
+          push: true
+          build-args: |
+            VITE_API_URL=${{ vars.PRODUCTION_API_URL || 'http://localhost:4451' }}
+          tags: |
+            ${{ env.IMAGE_PREFIX }}/atlas-frontend:${{ github.sha }}
+            ${{ env.IMAGE_PREFIX }}/atlas-frontend:latest
